@@ -6,6 +6,11 @@ Key patterns:
   This prevents context bloat from overwhelming the tool schema descriptions.
 - continue_with_tools_result(text): feeds ALL turn's results in ONE message
   This fixes MiniMax's tool-calling failure in second-turn when results are fed one-by-one.
+
+Structured output (Milestone 5):
+- research() returns str (plain text) — backward compatible
+- research_structured() returns RiskReport — new structured path
+- The agent writes freeform text, then output_parser extracts structured data
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ from langchain_core.messages import AIMessage, HumanMessage
 from src.tools.tool_schemas import TOOLS
 from src.llm_client import MiniMaxClient
 from src.tracing import get_tracer
+from src.schemas.risk_report import RiskReport
+from src.schemas.output_parser import parse_risk_report
 
 
 SYSTEM_PROMPT = """You are DeFi Research Agent — an autonomous blockchain security analyst.
@@ -140,8 +147,11 @@ class DeFiResearchAgent:
         msgs.append({"role": "user", "content": query})
         return msgs
 
-    async def research(self, query: str) -> str:
-        """Run the ReAct loop with bundled tool results."""
+    async def _run_react_loop(self, query: str) -> str:
+        """Core ReAct loop — returns plain text assessment.
+
+        This is the shared logic used by both research() and research_structured().
+        """
         api_key = os.environ.get("MINIMAX_API_KEY", "")
         if not api_key:
             raise ValueError("MINIMAX_API_KEY not set")
@@ -198,7 +208,7 @@ class DeFiResearchAgent:
                 await client.close()
                 return text
 
-            # ── Step 2: Execute ALL tools in parallel (or sequentially)
+            # ── Step 2: Execute ALL tools
             turn_results: list[dict] = []
             for tc in tool_calls:
                 tool_name = tc["name"]
@@ -263,3 +273,40 @@ class DeFiResearchAgent:
             "Max iterations reached. Summarizing findings:\n"
             + "\n".join(f"- {tr['tool']}: {tr['args']}" for tr in self.tools_results)
         )
+
+    async def research(self, query: str) -> str:
+        """Run the ReAct loop — returns plain text assessment.
+
+        Backward compatible with existing CLI usage.
+        """
+        return await self._run_react_loop(query)
+
+    async def research_structured(self, query: str, protocol_name: Optional[str] = None) -> tuple[str, RiskReport]:
+        """Run the ReAct loop and parse output into a structured RiskReport.
+
+        Args:
+            query: The research question (e.g. "Is Aave v3 safe to deposit $50k?")
+            protocol_name: Override protocol name if the query doesn't contain it
+
+        Returns:
+            Tuple of (raw_text, structured_report)
+            raw_text: the plain text assessment (same as research())
+            structured_report: RiskReport with machine-readable fields
+        """
+        raw_text = await self._run_react_loop(query)
+
+        # Extract protocol name from query if not provided
+        if protocol_name is None:
+            # Simple heuristic: first capitalized phrase in query
+            words = query.split()
+            proto = words[0] if words else "Unknown Protocol"
+            protocol_name = proto
+
+        # Parse into structured format
+        report = await parse_risk_report(
+            raw_text=raw_text,
+            protocol_name=protocol_name,
+            tools_results=self.tools_results,
+        )
+
+        return raw_text, report
