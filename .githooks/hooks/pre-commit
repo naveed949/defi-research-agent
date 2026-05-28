@@ -1,0 +1,46 @@
+#!/bin/bash
+# Pre-commit hook: block secret leaks
+
+RED='\033[0;31m'
+YELLOW='\033[0;33m'
+NC='\033[0m'
+
+BLOCK=0
+
+# Check for real .env files (not .env.example)
+while IFS= read -r file; do
+    if [[ "$file" != ".env.example" ]]; then
+        echo -e "${RED}❌ BLOCKED: '$file' looks like an .env file — must not be committed${NC}"
+        BLOCK=1
+    fi
+done < <(git diff --cached --name-only | grep -E '^\.env$')
+
+# Check for API key patterns in staged Python/shell files
+PATTERNS=(
+    "sk-cp-[a-zA-Z0-9]{40,}"
+    "sk-lf-[a-zA-Z0-9_-]{30,}"
+    "pk-lf-[a-zA-Z0-9_-]{30,}"
+    "0x[a-fA-F0-9]{40}"  # wallet addresses only if line also mentions key/secret
+)
+
+CHECK_FILES=$(git diff --cached --name-only | grep -iE '\.(py|sh|js|ts|json|yaml|yml|toml|env)$')
+
+for file in $CHECK_FILES; do
+    for pattern in "${PATTERNS[@]}"; do
+        MATCHES=$(git diff --cached "$file" | grep -E "$pattern" | grep -v "example\|placeholder\|your_|#" || true)
+        if [[ -n "$MATCHES" ]]; then
+            echo -e "${RED}❌ BLOCKED: Potential secret in staged '$file':${NC}"
+            echo "$MATCHES" | head -3 | sed 's/^/   /'
+            BLOCK=1
+        fi
+    done
+done
+
+if [[ $BLOCK -eq 1 ]]; then
+    echo ""
+    echo -e "${YELLOW}Fix above issues before committing. Use 'git commit --no-verify' to bypass (at your own risk).${NC}"
+    exit 1
+fi
+
+echo -e "\033[0;32m✅ Pre-commit: no secrets detected\033[0m"
+exit 0
