@@ -17,9 +17,9 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 # Set env BEFORE any imports that might cache state
-os.environ["MINIMAX_API_KEY"] = "sk-cp-Hfnd0IMIuSmGhKePFYHSWwn8YxHaNQtceTJv0Vm0ntwqWMC9-zXRt2P6Hk7fhQv179xFmHE8cZVbtYmeIAQXpfVC1bRguqBEg_RVqfNFz7fjfGekHqMjUKg"
-os.environ["LANGFUSE_PUBLIC_KEY"] = "pk-lf-ef75cef6-fd0b-4402-9b68-9dab549c430d"
-os.environ["LANGFUSE_SECRET_KEY"] = "sk-lf-8b3aa5f2-e9f2-411d-8b1e-c8a9a25b91ff"
+os.environ["MINIMAX_API_KEY"] = "YOUR_MINIMAX_API_KEY"
+os.environ["LANGFUSE_PUBLIC_KEY"] = "YOUR_LANGFUSE_PUBLIC_KEY"
+os.environ["LANGFUSE_SECRET_KEY"] = "YOUR_LANGFUSE_SECRET_KEY"
 os.environ["LANGFUSE_BASE_URL"] = "https://cloud.langfuse.com"
 
 
