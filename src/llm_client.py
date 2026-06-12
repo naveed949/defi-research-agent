@@ -11,6 +11,10 @@ import httpx
 from pydantic import BaseModel
 
 
+# Single source of truth for the model id used across the agent.
+DEFAULT_MODEL = "MiniMax-M2.7"
+
+
 class MiniMaxClient:
     BASE = "https://api.minimax.io/anthropic/v1"
 
@@ -56,7 +60,7 @@ class MiniMaxClient:
         self,
         messages: list[dict],
         tools: list[dict] | None = None,
-        model: str = "MiniMax-M2.7",
+        model: str = DEFAULT_MODEL,
         max_tokens: int = 8192,
         temperature: float = 0.1,
     ) -> dict:
@@ -83,7 +87,7 @@ class MiniMaxClient:
         self,
         messages: list[dict],
         tools: list[type[BaseModel]] | None = None,
-        model: str = "MiniMax-M2.7",
+        model: str = DEFAULT_MODEL,
         max_tokens: int = 8192,
         temperature: float = 0.1,
     ) -> dict:
@@ -109,41 +113,6 @@ class MiniMaxClient:
                     "arguments": block.get("input", {}),
                 })
         return result
-
-    async def continue_with_tools_result(
-        self,
-        original_query: str,
-        tools_result_text: str,
-        tools: list[type[BaseModel]] | None = None,
-        model: str = "MiniMax-M2.7",
-        max_tokens: int = 8192,
-        temperature: float = 0.1,
-    ) -> dict:
-        """Feed all tool results back to the LLM in a single turn.
-
-        Why this instead of one-at-a-time?
-        - MiniMax reads tool results better when they're bundled together
-        - One round trip instead of N for N parallel tool calls
-        - Reduces token usage by removing redundant context
-        """
-        messages = [
-            {"role": "user", "content": original_query},
-            {
-                "role": "user",
-                "content": (
-                    f"Here are the results from the tools I just called:\n\n"
-                    f"{tools_result_text}\n\n"
-                    f"Based on these results, what is your assessment?"
-                ),
-            },
-        ]
-        return await self.chat(
-            messages=messages,
-            tools=tools,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
 
     async def close(self):
         await self._client.aclose()
