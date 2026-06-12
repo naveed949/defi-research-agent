@@ -11,18 +11,30 @@ class EtherscanAPIError(Exception):
     """Raised when Etherscan API returns an error."""
 
 
+# Etherscan V2 is a single multichain endpoint selected by a chainid parameter,
+# not per-chain hostnames. https://docs.etherscan.io/etherscan-v2
+ETHERSCAN_V2_BASE = "https://api.etherscan.io/v2/api"
+
+CHAIN_IDS = {
+    "ethereum": 1,
+    "optimism": 10,
+    "polygon": 137,
+    "base": 8453,
+    "arbitrum": 42161,
+}
+
+
 def _call_etherscan(
     module: str,
     action: str,
     chain: str = "ethereum",
     **params,
 ) -> str | list | dict:
-    """Make a raw request to the Etherscan API.
+    """Make a raw request to the Etherscan V2 API.
 
     Why raw httpx instead of a library?
     - Etherscan API is simple REST — no wrapper needed
     - Full control over headers, timeouts, retries
-    - You already know how this works from Phase 1
     """
     api_key = os.environ.get("ETHERSCAN_API_KEY", "")
     if not api_key:
@@ -30,22 +42,16 @@ def _call_etherscan(
             "ETHERSCAN_API_KEY not set. Get one free at https://etherscan.io/apis"
         )
 
-    base_urls = {
-        "ethereum": "https://api.etherscan.io/v2",
-        "arbitrum": "https://api.arbiscan.io/v2",
-        "optimism": "https://api.optimistic.etherscan.io/v2",
-        "polygon": "https://api.polygonscan.com/v2",
-        "base": "https://api.basescan.org/v2",
-    }
-    base = base_urls.get(chain, base_urls["ethereum"])
+    chain_id = CHAIN_IDS.get(chain, CHAIN_IDS["ethereum"])
 
     params |= {
+        "chainid": chain_id,
         "module": module,
         "action": action,
         "apikey": api_key,
     }
 
-    url = f"{base}/api?{urlencode(params)}"
+    url = f"{ETHERSCAN_V2_BASE}?{urlencode(params)}"
 
     with httpx.Client(timeout=15.0) as client:
         response = client.get(url)
@@ -158,7 +164,13 @@ def get_holders(
     contract_address: str,
     chain: Literal["ethereum", "arbitrum", "optimism", "polygon", "base"] = "ethereum",
 ) -> dict:
-    """Fetch top token holders from Etherscan."""
+    """Estimate top token holders from recent transfer history.
+
+    Note: this is an approximation derived from the most recent token transfers
+    (Etherscan's free tier does not expose a holders endpoint). It tracks net
+    flow per address (inbound minus outbound) over the sampled transfers, so it
+    reflects recent activity rather than absolute on-chain balances.
+    """
     api_key = os.environ.get("ETHERSCAN_API_KEY", "")
     if not api_key:
         return {
@@ -185,16 +197,32 @@ def get_holders(
         return {"holders": [], "error": result}
 
     from collections import defaultdict
-    holdings = defaultdict(int)
+    net_flow: dict[str, int] = defaultdict(int)
     for tx in result[:1000]:
-        holdings[tx.get("to", "")] += int(tx.get("value", 0))
+        try:
+            value = int(tx.get("value", 0))
+        except (TypeError, ValueError):
+            continue
+        to_addr = tx.get("to", "")
+        from_addr = tx.get("from", "")
+        if to_addr:
+            net_flow[to_addr] += value
+        if from_addr:
+            net_flow[from_addr] -= value
 
-    top_holders = sorted(holdings.items(), key=lambda x: x[1], reverse=True)[:10]
+    # Only positive net holders are meaningful as "top holders".
+    top_holders = sorted(
+        ((addr, bal) for addr, bal in net_flow.items() if bal > 0),
+        key=lambda x: x[1],
+        reverse=True,
+    )[:10]
+
     return {
         "contract_address": contract_address,
         "chain": chain,
+        "is_approximation": True,
         "top_holders": [
-            {"address": addr, "balance": str(balance)}
+            {"address": addr, "net_balance": str(balance)}
             for addr, balance in top_holders
         ],
     }

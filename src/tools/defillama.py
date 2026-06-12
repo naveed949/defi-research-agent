@@ -146,15 +146,24 @@ def search_protocols(query: str) -> dict:
     results = []
     for proto in protocols[:10]:
         # DeFiLlama protocols endpoint returns different shape than protocol/{slug}
-        cct = proto.get("currentChainTvls", {}) or {}
+        cct = proto.get("currentChainTvls") or {}
         tvl = proto.get("tvl")
+
+        # Prefer the sum of per-chain TVLs; fall back to the flat `tvl` field
+        # (the /protocols list endpoint often omits currentChainTvls).
+        if isinstance(cct, dict) and cct:
+            tvl_value = float(sum(cct.values()))
+        elif tvl is not None:
+            tvl_value = float(tvl)
+        else:
+            tvl_value = 0.0
 
         results.append({
             "name": proto.get("name", ""),
             "slug": proto.get("slug", ""),
             "category": proto.get("category", ""),
             "chains": list(cct.keys()) if isinstance(cct, dict) else [],
-            "tvl": float(sum(cct.values())) if isinstance(cct, dict) else (float(tvl) if tvl else 0),
+            "tvl": tvl_value,
         })
 
     return {

@@ -1,9 +1,9 @@
 """
 Output parser for the On-Chain Research Agent.
 
-Takes the raw text output from the ReAct agent and parses it into
-a structured RiskReport using instructor (which wraps LLM calls with
-reliable Pydantic extraction).
+Takes the raw text output from the ReAct agent and parses it into a structured
+RiskReport via a dedicated extraction LLM call that returns JSON, which we then
+validate into Pydantic models (with a tool-result-based fallback).
 
 The key insight: we parse the text into a structured format, so even if the
 agent writes freeform text, we extract the structured fields. This is more
@@ -15,11 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
 
-import instructor
-
-from src.llm_client import MiniMaxClient
+from src.llm_client import MiniMaxClient, DEFAULT_MODEL
 from src.schemas.risk_report import RiskReport, RiskLevel, Recommendation, TVLTrend, RiskFactor
 
 
@@ -108,30 +105,25 @@ Extract into JSON with these fields:
 Return ONLY valid JSON. No markdown, no explanation."""
 
 
-    # Use instructor to get reliable structured output
-    # Patch httpx with instructor to get Pydantic models from raw API calls
-    client = instructor.from_openai(
-        MiniMaxClient(api_key),
-        mode=instructor.Mode.JSON,
-    )
-
     try:
-        # Call the MiniMax client directly with structured output
         mm_client = MiniMaxClient(api_key)
 
-        # First try to extract with a direct structured call
+        # The MiniMax Anthropic-compatible endpoint only accepts user/assistant
+        # message roles, so the parser instructions are prepended to the user
+        # message rather than sent as a separate system message.
         response = await mm_client._request(
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT_PARSE},
-                {"role": "user", "content": extraction_prompt},
+                {
+                    "role": "user",
+                    "content": f"{SYSTEM_PROMPT_PARSE}\n\n{extraction_prompt}",
+                },
             ],
-            model="MiniMax-M2.7",
+            model=DEFAULT_MODEL,
             max_tokens=2048,
             temperature=0.1,
         )
 
-        # Parse the text response into structured format manually
-        # since we can't use instructor.patch on MiniMaxClient directly
+        # Extract the JSON the model returned and validate it into RiskReport.
         text = ""
         for block in response.get("content", []):
             if block.get("type") == "text":

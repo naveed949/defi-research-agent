@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import os
-import time
+import time as _time
 from typing import Optional, Any
 from contextlib import contextmanager
 

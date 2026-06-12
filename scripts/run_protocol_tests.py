@@ -1,26 +1,29 @@
 #!/usr/bin/env python3
 """
-Run the 5 DeFi protocol tests for Milestone 4.
+Integration script: run the agent against 5 real DeFi protocols.
 
-Tests the agent against real protocols with real API calls.
-Each test gets its own asyncio loop with an independent timeout.
+This is NOT a unit test — it makes real LLM and API calls and is meant to be
+run manually. Credentials are read from the environment / .env (never hardcoded).
+
+Usage:
+    uv run python scripts/run_protocol_tests.py
 """
 
 import asyncio
-import json
 import os
 import sys
-import traceback
+
+from dotenv import load_dotenv
 
 # Ensure project root is on path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-# Set env BEFORE any imports that might cache state
-os.environ["MINIMAX_API_KEY"] = "YOUR_MINIMAX_API_KEY"
-os.environ["LANGFUSE_PUBLIC_KEY"] = "YOUR_LANGFUSE_PUBLIC_KEY"
-os.environ["LANGFUSE_SECRET_KEY"] = "YOUR_LANGFUSE_SECRET_KEY"
-os.environ["LANGFUSE_BASE_URL"] = "https://cloud.langfuse.com"
+load_dotenv()
+
+if not os.environ.get("MINIMAX_API_KEY"):
+    print("MINIMAX_API_KEY not set — populate your .env before running this script.")
+    sys.exit(1)
 
 
 PROTOCOLS = [

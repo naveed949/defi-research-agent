@@ -22,7 +22,6 @@ load_dotenv()
 
 from src.agent.react_agent import DeFiResearchAgent
 from src.tracing import get_tracer
-from src.schemas.risk_report import RiskLevel, Recommendation
 
 
 def print_report(report) -> None:

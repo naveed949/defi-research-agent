@@ -2,10 +2,13 @@
 The ReAct agent for On-Chain Research — instrumented with Langfuse v4.
 
 Key patterns:
-- _build_messages(query, prior_results): only injects the LAST turn's tool results
-  This prevents context bloat from overwhelming the tool schema descriptions.
-- continue_with_tools_result(text): feeds ALL turn's results in ONE message
-  This fixes MiniMax's tool-calling failure in second-turn when results are fed one-by-one.
+- _build_messages(query, prior_results): injects the LAST turn's tool results
+  (bundled into a single message). This keeps the tool schema descriptions near
+  the top of the context window and avoids feeding results one-by-one, which
+  MiniMax handles poorly.
+- One LLM call per turn: each turn either requests more tools or writes the
+  final assessment. Results flow into the next turn via _build_messages — there
+  is no separate continuation call, so requested tool calls are never dropped.
 
 Structured output (Milestone 5):
 - research() returns str (plain text) — backward compatible
@@ -23,7 +26,7 @@ from typing import Optional
 from langchain_core.messages import AIMessage, HumanMessage
 
 from src.tools.tool_schemas import TOOLS
-from src.llm_client import MiniMaxClient
+from src.llm_client import MiniMaxClient, DEFAULT_MODEL
 from src.tracing import get_tracer
 from src.schemas.risk_report import RiskReport
 from src.schemas.output_parser import parse_risk_report
@@ -78,14 +81,8 @@ class DeFiResearchAgent:
             from src.tools.defillama import get_yield_data
             return get_yield_data(**tool_args)
         elif tool_name == "GetAuditData":
-            # This tool will wire to Phase 2's auditor in Milestone 5
-            # For now, return a placeholder that explains the limitation
-            return {
-                "note": "GetAuditData will be wired to Phase 2 smart contract auditor in Milestone 5.",
-                "protocol": tool_args.get("contract_address", tool_args.get("protocol_name", "unknown")),
-                "audit_status": "pending_integration",
-                "suggestion": "Set ETHERSCAN_API_KEY or defer audit until Milestone 5.",
-            }
+            from src.tools.auditor import scan_contract_code
+            return scan_contract_code(**tool_args)
         elif tool_name == "GetTransactionHistory":
             from src.tools.etherscan import get_transaction_history
             return get_transaction_history(**tool_args)
@@ -165,114 +162,120 @@ class DeFiResearchAgent:
         loop_span = tracer.start_span("research_loop", metadata={"query": query[:200]})
         prior_results: list[dict] = []
 
-        iteration = 0
-        while iteration < self.max_iterations:
-            iteration += 1
-            turn_span = tracer.start_span(f"turn_{iteration}")
+        final_text = ""
+        try:
+            iteration = 0
+            while iteration < self.max_iterations:
+                iteration += 1
+                turn_span = tracer.start_span(f"turn_{iteration}")
 
-            # ── Step 1: LLM decides what tools to call
-            msgs = self._build_messages(query, prior_results)
-            t0 = _now_ms()
-            llm_result = await client.chat(
-                messages=msgs,
-                tools=TOOLS,
-                max_tokens=2048,
-                temperature=0.1,
-            )
-            latency = _now_ms() - t0
-
-            text = llm_result["text"]
-            tool_calls = llm_result["tool_calls"]
-            raw = llm_result.get("raw", {})
-            usage = raw.get("usage", {})
-
-            gen_span = tracer.generation(
-                model="MiniMax-M2.7",
-                usage={
-                    "input_tokens": usage.get("input_tokens", 0),
-                    "output_tokens": usage.get("output_tokens", 0),
-                },
-                metadata={
-                    "iteration": iteration,
-                    "tool_calls_count": len(tool_calls),
-                    "latency_ms": latency,
-                },
-            )
-            tracer.end_span(gen_span)
-
-            if not tool_calls:
-                tracer.end_span(turn_span)
-                tracer.end_span(loop_span)
-                tracer.flush()
-                tracer.end_run(trace_id)
-                await client.close()
-                return text
-
-            # ── Step 2: Execute ALL tools
-            turn_results: list[dict] = []
-            for tc in tool_calls:
-                tool_name = tc["name"]
-                tool_args = tc["arguments"]
-                t_span = tracer.tool_span(tool_name=tool_name, tool_args=tool_args)
-                result = await asyncio.get_event_loop().run_in_executor(
-                    None, self._execute_tool, tool_name, tool_args
+                # ── Step 1: LLM decides what tools to call.
+                # _build_messages injects the previous turn's results (bundled in a
+                # single message), so each turn sees the latest evidence and can
+                # either call more tools or write the final assessment.
+                msgs = self._build_messages(query, prior_results)
+                t0 = _now_ms()
+                llm_result = await client.chat(
+                    messages=msgs,
+                    tools=TOOLS,
+                    max_tokens=2048,
+                    temperature=0.1,
                 )
-                result_str = json.dumps(result)
-                tracer.end_span(t_span, metadata={"result_size": len(result_str)})
-                turn_results.append({
-                    "tool": tool_name,
-                    "args": tool_args,
-                    "result": result_str,
-                })
+                latency = _now_ms() - t0
 
-            prior_results = turn_results[:]
-            self.tools_results.extend(turn_results)
+                text = llm_result["text"]
+                tool_calls = llm_result["tool_calls"]
+                raw = llm_result.get("raw", {})
+                usage = raw.get("usage", {})
 
-            # ── Step 3: Feed ALL results back in ONE message
-            all_text = "## Tool Results:\n" + "\n".join(
-                f"### {tr['tool']}\n{tr['result'][:1000]}"
-                for tr in turn_results
+                gen_span = tracer.generation(
+                    model=DEFAULT_MODEL,
+                    usage={
+                        "input_tokens": usage.get("input_tokens", 0),
+                        "output_tokens": usage.get("output_tokens", 0),
+                    },
+                    metadata={
+                        "iteration": iteration,
+                        "tool_calls_count": len(tool_calls),
+                        "latency_ms": latency,
+                    },
+                )
+                tracer.end_span(gen_span)
+
+                # No tool calls → the model is done; return its assessment.
+                if not tool_calls:
+                    tracer.end_span(turn_span)
+                    final_text = text
+                    return final_text
+
+                # ── Step 2: Execute ALL tool calls from this turn.
+                turn_results: list[dict] = []
+                for tc in tool_calls:
+                    tool_name = tc["name"]
+                    tool_args = tc["arguments"]
+                    t_span = tracer.tool_span(tool_name=tool_name, tool_args=tool_args)
+                    result = await asyncio.get_event_loop().run_in_executor(
+                        None, self._execute_tool, tool_name, tool_args
+                    )
+                    result_str = json.dumps(result)
+                    tracer.end_span(t_span, metadata={"result_size": len(result_str)})
+                    turn_results.append({
+                        "tool": tool_name,
+                        "args": tool_args,
+                        "result": result_str,
+                    })
+
+                # ── Step 3: Carry results into the next turn.
+                # The results are injected via _build_messages on the next pass —
+                # there is no separate continuation call, so tool calls are never
+                # silently dropped.
+                prior_results = turn_results[:]
+                self.tools_results.extend(turn_results)
+                tracer.end_span(turn_span, metadata={"tools_executed": len(turn_results)})
+
+            # Max iterations hit — return the last text if any, else a summary.
+            final_text = text or (
+                "Max iterations reached. Summarizing findings:\n"
+                + "\n".join(f"- {tr['tool']}: {tr['args']}" for tr in self.tools_results)
             )
-            t0 = _now_ms()
-            cont = await client.continue_with_tools_result(
-                original_query=query,
-                tools_result_text=all_text,
-                tools=TOOLS,
-                max_tokens=2048,
-                temperature=0.1,
-            )
-            cont_latency = _now_ms() - t0
+            return final_text
+        finally:
+            tracer.end_span(loop_span)
+            tracer.flush()
+            tracer.end_run(trace_id)
+            await client.close()
 
-            cont_gen = tracer.generation(
-                model="MiniMax-M2.7",
-                metadata={
-                    "continuation": True,
-                    "tools_batch": len(turn_results),
-                    "latency_ms": cont_latency,
-                },
-            )
-            tracer.end_span(cont_gen)
+    # Common leading words that are never protocol names.
+    _STOPWORDS = {
+        "is", "are", "the", "a", "an", "assess", "analyze", "what", "how",
+        "should", "can", "could", "would", "do", "does", "tell", "me", "about",
+    }
 
-            if not cont["tool_calls"]:
-                tracer.end_span(turn_span)
-                tracer.end_span(loop_span)
-                tracer.flush()
-                tracer.end_run(trace_id)
-                await client.close()
-                return cont["text"]
+    def _infer_protocol_name(self, query: str) -> str:
+        """Best-effort protocol name for a structured report.
 
-            # Update for next iteration
-            tool_calls = cont["tool_calls"]
-            prior_results = turn_results[:]
+        Order of preference:
+        1. Authoritative name from a GetProtocolTVL tool result.
+        2. Top match name from a SearchDeFiLlama tool result.
+        3. First non-stopword token from the query.
+        """
+        for tr in self.tools_results:
+            try:
+                data = json.loads(tr["result"])
+            except Exception:
+                continue
+            if tr["tool"] == "GetProtocolTVL" and data.get("name"):
+                return data["name"]
+            if tr["tool"] == "SearchDeFiLlama":
+                results = data.get("results") or []
+                if results and results[0].get("name"):
+                    return results[0]["name"]
 
-        tracer.end_span(loop_span)
-        tracer.flush()
-        tracer.end_run(trace_id)
-        await client.close()
-        return (
-            "Max iterations reached. Summarizing findings:\n"
-            + "\n".join(f"- {tr['tool']}: {tr['args']}" for tr in self.tools_results)
-        )
+        for word in query.split():
+            cleaned = word.strip("?,.!:;\"'")
+            if cleaned and cleaned.lower() not in self._STOPWORDS:
+                return cleaned
+        return "Unknown Protocol"
 
     async def research(self, query: str) -> str:
         """Run the ReAct loop — returns plain text assessment.
@@ -295,12 +298,10 @@ class DeFiResearchAgent:
         """
         raw_text = await self._run_react_loop(query)
 
-        # Extract protocol name from query if not provided
+        # Resolve the protocol name. Prefer authoritative names from tool results
+        # (DeFiLlama), then fall back to a stopword-aware scan of the query.
         if protocol_name is None:
-            # Simple heuristic: first capitalized phrase in query
-            words = query.split()
-            proto = words[0] if words else "Unknown Protocol"
-            protocol_name = proto
+            protocol_name = self._infer_protocol_name(query)
 
         # Parse into structured format
         report = await parse_risk_report(
